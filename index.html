@@ -226,6 +226,7 @@ body::before { content: ''; position: fixed; top: 0; left: 0; right: 0; bottom: 
 .event-effect .ef-value.neutral { color: var(--dim); }
 @media (max-width: 768px) {
   .dashboard-grid, .budget-columns { grid-template-columns: 1fr; }
+  .dashboard-grid { flex: none; } /* let panels take their full height and scroll the page */
   .game-title { font-size: 16px; }
   .scroll-text { font-size: 9px; }
 }
@@ -305,9 +306,10 @@ body::before { content: ''; position: fixed; top: 0; left: 0; right: 0; bottom: 
 </div>
 <div id="gameover-screen" class="screen">
   <div class="title-star">★</div>
-  <div class="gameover-title">GAME OVER</div>
+  <div class="gameover-title" id="gameover-title">GAME OVER</div>
   <div class="gameover-msg" id="gameover-msg"></div>
-  <button class="gameover-btn" onclick="location.reload()">TRY AGAIN</button>
+  <div class="budget-summary" id="gameover-stats" style="max-width:500px;"></div>
+  <button class="gameover-btn" id="gameover-btn" onclick="location.reload()">TRY AGAIN</button>
 </div>
 <div id="main-screen" class="screen">
   <div class="top-bar">
@@ -321,6 +323,7 @@ body::before { content: ''; position: fixed; top: 0; left: 0; right: 0; bottom: 
       <div class="stat-row"><span class="stat-label">ECONOMY</span><span class="stat-value negative" id="stat-economy"></span></div>
       <div class="stat-row"><span class="stat-label">TREND</span><span class="stat-value" id="stat-trend"></span></div>
       <div class="stat-row"><span class="stat-label">BUDGET</span><span class="stat-value" id="stat-budget"></span></div>
+      <div class="stat-row" id="row-imf" style="display:none;"><span class="stat-label">IMF REPAYMENTS</span><span class="stat-value negative" id="stat-imf"></span></div>
       <div class="approval-display">
         <div class="approval-number" id="stat-approval"></div>
         <div class="approval-label">PUBLIC APPROVAL</div>
@@ -345,6 +348,8 @@ body::before { content: ''; position: fixed; top: 0; left: 0; right: 0; bottom: 
     <button class="next-turn-btn" onclick="nextTurn()">NEXT MONTH →</button>
   </div>
 </div>
+<script src="balance.js"></script>
+<script src="events.js"></script>
 <script>
 const MONTHS = ['JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC'];
 const TOTAL_SEATS = 250;
@@ -378,7 +383,9 @@ const PORTFOLIOS = {
 
 let gameState = {
   playerName: '', playerGender: '', turn: 0, month: 4, year: 2025,
-  treasury: 50000000, economicGrowth: -15,
+  treasury: 50000000, economicGrowth: BALANCE.growth.start,
+  lastingGrowth: 0,        // permanent growth changes from events
+  growthThisYear: [],      // monthly growth since the last budget, averaged to adjust income
   factions: {
     revolutionaries: { size: 0, approval: 100 },
     liberals:        { size: 0, approval: 40 },
@@ -389,12 +396,11 @@ let gameState = {
   consecutiveNegativeMonths: 0, consecutivePositiveMonths: 0,
   factionDriftAccum: { revolutionaries: 0, liberals: 0, conservatives: 0, nationalists: 0 },
   // Budget state
-  baseIncome: 30000000,
-  lastSpending: 25000000,
+  baseIncome: BALANCE.startIncome,
   annualIncome: 30000000,
   annualSpending: 25000000,
   monthlyBudgetEffect: 0, // (income - spending) / 12, applied monthly
-  imfDebtPayment: 0,      // hidden monthly debt from IMF loans
+  imfLoans: [],           // { monthly, monthsLeft }
   portfolios: {},          // current spending per portfolio
   nextBudgetTurn: -1,      // set after first coalition
   budgetSet: false,
@@ -402,7 +408,12 @@ let gameState = {
   // Event tracking
   pendingEvent: null,       // event to show this turn
   firstBudgetDone: false,   // triggers first event
-  eventsCompleted: []       // IDs of completed events
+  eventsCompleted: [],      // IDs of completed events
+  // Record of the regime, for losing conditions and the final verdict
+  bankruptcies: 0,
+  monthsOfUnrest: 0,
+  electionsWon: 0,
+  approvalTotal: 0
 };
 
 let coalitionSelection = [];
@@ -446,14 +457,24 @@ function calculateElection() {
   return results;
 }
 
+// ===== APPROVAL HELPERS =====
+// Approval is stored with decimals; everything the player sees or is judged on uses the rounded value.
+function approvalOf(fk) { return Math.round(gameState.factions[fk].approval); }
+function changeApproval(fk, amount) {
+  const f = gameState.factions[fk];
+  f.approval = Math.max(0, Math.min(100, f.approval + amount));
+}
+function round1(n) { return Math.round(n * 10) / 10; }
+function formatPct(n) { const r = round1(n); return (r >= 0 ? '+' : '') + r + '%'; }
+
 // ===== COALITION =====
 function calculatePublicApproval() { let t = 0; for (const k in gameState.factions) { t += (gameState.factions[k].size / 100) * gameState.factions[k].approval; } return Math.round(t); }
 
 function getCoalitionWillingness() {
-  const f = gameState.factions; const pa = calculatePublicApproval();
+  const con = approvalOf('conservatives'), lib = approvalOf('liberals'), pa = calculatePublicApproval();
   return {
-    traditionalist: { willing: f.conservatives.approval > 35, reason: f.conservatives.approval > 35 ? `CONSERVATIVE APPROVAL AT ${f.conservatives.approval}% (>35%)` : `CONSERVATIVE APPROVAL TOO LOW: ${f.conservatives.approval}% (NEED >35%)`, incompatible: ['centrist'] },
-    centrist: { willing: f.liberals.approval > 35, reason: f.liberals.approval > 35 ? `LIBERAL APPROVAL AT ${f.liberals.approval}% (>35%)` : `LIBERAL APPROVAL TOO LOW: ${f.liberals.approval}% (NEED >35%)`, incompatible: ['traditionalist'] },
+    traditionalist: { willing: con > 35, reason: con > 35 ? `CONSERVATIVE APPROVAL AT ${con}% (>35%)` : `CONSERVATIVE APPROVAL TOO LOW: ${con}% (NEED >35%)`, incompatible: ['centrist'] },
+    centrist: { willing: lib > 35, reason: lib > 35 ? `LIBERAL APPROVAL AT ${lib}% (>35%)` : `LIBERAL APPROVAL TOO LOW: ${lib}% (NEED >35%)`, incompatible: ['traditionalist'] },
     farmers: { willing: pa > 40, reason: pa > 40 ? `PUBLIC APPROVAL AT ${pa}% (>40%)` : `PUBLIC APPROVAL TOO LOW: ${pa}% (NEED >40%)`, incompatible: [] },
     renewal: { willing: false, reason: "WILL NEVER JOIN A COALITION WITH THE WORKER'S PARTY", incompatible: [] }
   };
@@ -521,7 +542,52 @@ function confirmCoalition() {
   showBudget();
 }
 
-function gameOver(msg) { document.getElementById('gameover-msg').textContent = msg; showScreen('gameover-screen'); }
+// ===== ENDINGS =====
+function gameOver(msg) { showEnding('GAME OVER', msg, 'TRY AGAIN', null); }
+
+function averageApproval() { return gameState.turn > 0 ? Math.round(gameState.approvalTotal / gameState.turn) : calculatePublicApproval(); }
+
+// Out of 100: popularity 40, economy 30, treasury 20, solvency 10
+function calculateScore() {
+  const clamp = (v, max) => Math.max(0, Math.min(max, v));
+  const popularity = clamp(averageApproval() - 30, 40); // 30% scores nothing, 70% scores full marks
+  const economy = clamp(10 + 30 * Math.log2(gameState.baseIncome / BALANCE.startIncome), 30);
+  const treasury = clamp(gameState.treasury / 5000000, 20);
+  const solvency = clamp(10 - 5 * gameState.bankruptcies, 10);
+  return Math.round(popularity + economy + treasury + solvency);
+}
+
+const VERDICTS = [
+  { min: 60, title: 'ETERNAL CHAIRMAN', text: 'THE PEOPLE SING YOUR NAME. SOME OF THEM VOLUNTARILY. YOUR STATUE IS SO LARGE IT HAS ITS OWN WEATHER.' },
+  { min: 54, title: 'HERO OF THE PEOPLE', text: 'THE TRAINS RUN, THE SHELVES ARE MOSTLY FULL, AND YOUR PORTRAIT HANGS IN EVERY SCHOOL. NOT BAD, COMRADE.' },
+  { min: 48, title: 'COMPETENT BUREAUCRAT', text: 'NOBODY WILL WRITE SONGS ABOUT YOU, BUT THE PAPERWORK WAS IMPECCABLE.' },
+  { min: 0,  title: 'SURVIVED BY ACCIDENT', text: 'HISTORIANS CANNOT EXPLAIN HOW YOU LASTED THIS LONG. NEITHER CAN YOUR MINISTERS.' }
+];
+
+function completeRule() {
+  const score = calculateScore();
+  const verdict = VERDICTS.find(v => score >= v.min);
+  showEnding('THE REVOLUTION ENDURES!', `AFTER ${BALANCE.totalTurns / 12} YEARS YOU RETIRE TO YOUR DACHA. ${verdict.text}`, 'RULE AGAIN', { score, title: verdict.title });
+}
+
+function showEnding(title, msg, button, result) {
+  document.getElementById('gameover-title').textContent = title;
+  document.getElementById('gameover-msg').textContent = msg;
+  document.getElementById('gameover-btn').textContent = button;
+  const years = Math.floor(gameState.turn / 12), months = gameState.turn % 12;
+  const rows = [
+    ['TIME IN POWER', `${years}Y ${months}M`],
+    ['ELECTIONS WON', gameState.electionsWon],
+    ['AVERAGE APPROVAL', averageApproval() + '%'],
+    ['STATE INCOME', formatMoney(gameState.baseIncome) + '/YR'],
+    ['TREASURY', formatMoney(gameState.treasury)],
+    ['BANKRUPTCIES', gameState.bankruptcies]
+  ];
+  if (result) rows.push(['VERDICT', result.title], ['FINAL SCORE', result.score + ' / 100']);
+  document.getElementById('gameover-stats').innerHTML = '<div class="budget-summary-title">THE OFFICIAL RECORD</div>' +
+    rows.map(([l, v]) => `<div class="budget-summary-row"><span class="bs-label">${l}</span><span class="bs-value">${v}</span></div>`).join('');
+  showScreen('gameover-screen');
+}
 
 // ===== SCREENS =====
 function showScreen(id) { document.querySelectorAll('.screen').forEach(s => s.classList.remove('active')); document.getElementById(id).classList.add('active'); }
@@ -549,10 +615,11 @@ function showElection() {
   else { msg.className = 'election-winner-msg coalition'; msg.innerHTML = `THE WORKER'S PARTY WINS ONLY ${ws} SEATS.<br>NO VIABLE COALITION EXISTS. THE REVOLUTION IS OVER.`; btn.textContent = 'ACCEPT DEFEAT'; btn.onclick = () => gameOver('YOU FAILED TO SECURE A PARLIAMENTARY MAJORITY. THE OPPOSITION HAS FORMED A GOVERNMENT WITHOUT YOU. THE REVOLUTION IS OVER, COMRADE.'); }
   showScreen('election-screen');
   setTimeout(() => { c.querySelectorAll('.election-bar-fill').forEach(bar => { bar.style.width = bar.dataset.target + '%'; }); }, 100);
-  gameState.nextElectionTurn = gameState.turn + 36;
+  gameState.nextElectionTurn = gameState.turn + BALANCE.electionInterval;
 }
 
 function afterElectionResults() {
+  gameState.electionsWon++;
   const ws = gameState.parliament.workers.seats;
   if (ws >= MAJORITY) { gameState.coalition = []; document.getElementById('parliament-panel').style.display = 'flex'; showBudget(); }
   else { showScreen('coalition-screen'); renderCoalitionScreen(); }
@@ -564,9 +631,14 @@ let budgetDraft = { taxPolicy: 'normal', portfolios: {} };
 function showBudget() {
   // Calculate income: base income adjusted by economic growth from previous year
   if (gameState.budgetSet) {
-    // Subsequent budgets: income adjusts by economic growth %
-    gameState.baseIncome = Math.round(gameState.baseIncome * (1 + gameState.economicGrowth / 100));
+    // Subsequent budgets: income adjusts by the year's average growth
+    const months = gameState.growthThisYear;
+    const average = months.length ? months.reduce((a, b) => a + b, 0) / months.length : 0;
+    // Pro-rated, because an election can bring a budget forward
+    gameState.baseIncome = Math.round(gameState.baseIncome * (1 + (average / 100) * (months.length / 12)));
   }
+
+  gameState.growthThisYear = [];
 
   budgetDraft.taxPolicy = gameState.taxPolicy;
   budgetDraft.portfolios = {};
@@ -580,19 +652,22 @@ function showBudget() {
   showScreen('budget-screen');
 }
 
-function getIncomeForTax(policy) {
-  const base = gameState.baseIncome;
-  if (policy === 'low') return Math.round(base * 0.8);
-  if (policy === 'high') return Math.round(base * 1.2);
-  return base;
+function getIncomeForTax(policy) { return Math.round(gameState.baseIncome * BALANCE.tax[policy].income); }
+
+function describeTax(policy) {
+  const t = BALANCE.tax[policy];
+  const parts = [t.income === 1 ? 'NO CHANGE TO INCOME' : `INCOME ${formatPct((t.income - 1) * 100)}`];
+  if (t.growth) parts.push(`GROWTH ${formatPct(t.growth)}`);
+  for (const fk in t.approval) parts.push(`${FACTION_SHORT[fk]} ${formatPct(t.approval[fk])}`);
+  return parts.join(' · ');
 }
 
 function renderTaxOptions() {
   const c = document.getElementById('tax-options'); c.innerHTML = '';
   const options = [
-    { key: 'low', name: '📉 LOW TAXES', effects: 'GOVERNMENT INCOME -20%' },
-    { key: 'normal', name: '📊 NORMAL TAXES', effects: 'NO CHANGE TO INCOME' },
-    { key: 'high', name: '📈 HIGH TAXES', effects: 'GOVERNMENT INCOME +20%' }
+    { key: 'low', name: '📉 LOW TAXES', effects: describeTax('low') },
+    { key: 'normal', name: '📊 NORMAL TAXES', effects: describeTax('normal') },
+    { key: 'high', name: '📈 HIGH TAXES', effects: describeTax('high') }
   ];
   options.forEach(opt => {
     const div = document.createElement('div');
@@ -605,6 +680,7 @@ function renderTaxOptions() {
 }
 
 const BUDGET_STEP = 500000;
+const FACTION_SHORT = { revolutionaries: 'REV', liberals: 'LIB', conservatives: 'CON', nationalists: 'NAT' };
 
 function adjustPortfolio(pk, delta) {
   const newVal = budgetDraft.portfolios[pk] + delta;
@@ -637,6 +713,9 @@ function updateBudgetSummary() {
   let spending = 0; for (const pk in budgetDraft.portfolios) spending += budgetDraft.portfolios[pk];
   const balance = income - spending;
   const monthly = Math.round(balance / 12);
+  const maxDeficit = Math.round(income * BALANCE.maxDeficitShare);
+  const rejected = -balance > maxDeficit;
+  const loans = loanRepayment();
 
   const s = document.getElementById('budget-summary');
   s.innerHTML = `
@@ -646,128 +725,92 @@ function updateBudgetSummary() {
     <hr class="budget-divider">
     <div class="budget-summary-row"><span class="bs-label">ANNUAL BALANCE</span><span class="bs-value ${balance >= 0 ? 'surplus' : 'deficit'}">${balance >= 0 ? '+' : ''}${formatMoney(balance)}${balance >= 0 ? ' SURPLUS' : ' DEFICIT'}</span></div>
     <div class="budget-summary-row"><span class="bs-label">MONTHLY EFFECT</span><span class="bs-value ${monthly >= 0 ? 'surplus' : 'deficit'}">${monthly >= 0 ? '+' : ''}${formatMoney(monthly)}/MO</span></div>
-    ${balance < 0 ? '<div style="font-size:6px;color:var(--gold);margin-top:8px;text-align:center;">⚠ WARNING: RUNNING A DEFICIT WILL DRAIN THE TREASURY</div>' : ''}
+    ${loans > 0 ? `<div class="budget-summary-row"><span class="bs-label">IMF REPAYMENTS</span><span class="bs-value deficit">-${formatMoney(loans)}/MO</span></div>` : ''}
+    ${rejected ? `<div style="font-size:7px;color:var(--red);margin-top:8px;text-align:center;">✗ THE BANKS REFUSE! MAXIMUM DEFICIT IS ${formatMoney(maxDeficit)} — CUT ${formatMoney(-balance - maxDeficit)} OR RAISE TAXES</div>` : balance < 0 ? '<div style="font-size:6px;color:var(--gold);margin-top:8px;text-align:center;">⚠ WARNING: RUNNING A DEFICIT WILL DRAIN THE TREASURY</div>' : ''}
   `;
 
-  renderBudgetImpact(spending);
-  document.getElementById('budget-confirm-btn').disabled = false;
+  renderBudgetImpact();
+  document.getElementById('budget-confirm-btn').disabled = rejected;
 }
 
-function calcSpendingGrowthEffect() {
-  // Calculate weighted spending change where industry has 2x weight
-  const oldSpending = gameState.lastSpending;
-  if (oldSpending <= 0) return 0;
-  let oldWeighted = 0, newWeighted = 0;
+// Policy effects depend only on the policies now in force, never on how they were reached.
+// So raising and then cutting spending gains nothing overall.
+// Spending is judged against the size of the economy: as income grows, the people expect more.
+function spendingDoublings(spend, defaultSpend) {
+  const expected = defaultSpend * gameState.baseIncome / BALANCE.startIncome;
+  return Math.log2(Math.max(spend, BUDGET_STEP / 2) / expected);
+}
+
+function policyGrowth(portfolios, taxPolicy) {
+  let spend = 0, base = 0;
   for (const pk in PORTFOLIOS) {
-    const weight = pk === 'industry' ? 2 : 1;
-    oldWeighted += gameState.portfolios[pk] * weight;
-    newWeighted += budgetDraft.portfolios[pk] * weight;
+    const weight = pk === 'industry' ? BALANCE.growth.industryWeight : 1;
+    spend += portfolios[pk] * weight;
+    base += PORTFOLIOS[pk].default * weight;
   }
-  if (oldWeighted <= 0) return 0;
-  const weightedChange = ((newWeighted - oldWeighted) / oldWeighted) * 100;
-  return Math.round(weightedChange * 0.3 * 10) / 10;
+  const cap = BALANCE.growth.maxSpendingEffect;
+  const effect = Math.max(-cap, Math.min(cap, BALANCE.growth.perDoubling * spendingDoublings(spend, base)));
+  return effect + BALANCE.tax[taxPolicy].growth;
 }
 
-function calcPortfolioApproval() {
-  // Each portfolio: cap at +2% positive, -1% negative per portfolio
-  const portApproval = { revolutionaries: 0, liberals: 0, conservatives: 0, nationalists: 0 };
+function targetGrowth(portfolios = gameState.portfolios, taxPolicy = gameState.taxPolicy) {
+  return BALANCE.growth.baseline + gameState.lastingGrowth + policyGrowth(portfolios, taxPolicy);
+}
+
+function policyApproval(portfolios, taxPolicy) {
+  const A = BALANCE.approval;
+  const result = { revolutionaries: 0, liberals: 0, conservatives: 0, nationalists: 0 };
   for (const pk in PORTFOLIOS) {
     const p = PORTFOLIOS[pk];
-    const oldVal = gameState.portfolios[pk];
-    const newVal = budgetDraft.portfolios[pk];
-    if (oldVal === 0) continue;
-    const pctChange = ((newVal - oldVal) / oldVal) * 100;
-    const tiers = pctChange / 10;
-    // Uncapped raw values per portfolio
-    p.positive.forEach(fk => {
-      const raw = tiers * 2;
-      portApproval[fk] += Math.max(-1, Math.min(2, Math.round(raw)));
-    });
-    p.negative.forEach(fk => {
-      const raw = -(tiers * 1);
-      portApproval[fk] += Math.max(-1, Math.min(2, Math.round(raw)));
-    });
+    const raw = A.perDoubling * spendingDoublings(portfolios[pk], p.default);
+    const effect = Math.max(-A.maxPerPortfolio, Math.min(A.maxPerPortfolio, raw));
+    p.positive.forEach(fk => { result[fk] += effect; });
+    p.negative.forEach(fk => { result[fk] -= effect * A.opposedShare; });
   }
-  return portApproval;
+  const tax = BALANCE.tax[taxPolicy].approval;
+  for (const fk in tax) result[fk] += tax[fk];
+  return result;
 }
 
-function renderBudgetImpact(newSpending) {
-  const growthFromSpending = calcSpendingGrowthEffect();
+function draftApprovalChange() {
+  const before = policyApproval(gameState.portfolios, gameState.taxPolicy);
+  const after = policyApproval(budgetDraft.portfolios, budgetDraft.taxPolicy);
+  const change = {};
+  for (const fk in after) change[fk] = after[fk] - before[fk];
+  return change;
+}
 
-  let taxGrowth = 0;
-  if (budgetDraft.taxPolicy === 'low') taxGrowth = 1;
-  if (budgetDraft.taxPolicy === 'high') taxGrowth = -1;
-
-  const totalGrowthChange = growthFromSpending + taxGrowth;
-  const projectedGrowth = Math.round((gameState.economicGrowth + totalGrowthChange) * 10) / 10;
-
-  // Tax approval
-  const taxApproval = { revolutionaries: 0, liberals: 0, conservatives: 0, nationalists: 0 };
-  if (budgetDraft.taxPolicy === 'low') { taxApproval.revolutionaries = -10; taxApproval.conservatives = 10; }
-  if (budgetDraft.taxPolicy === 'high') { taxApproval.revolutionaries = 10; taxApproval.liberals = -3; taxApproval.conservatives = -10; taxApproval.nationalists = -3; }
-
-  // Portfolio approval (capped)
-  const portApproval = calcPortfolioApproval();
-
-  // Total
-  const totalApproval = {};
-  for (const fk in taxApproval) totalApproval[fk] = taxApproval[fk] + portApproval[fk];
-
-  const fNames = { revolutionaries: 'REV', liberals: 'LIB', conservatives: 'CON', nationalists: 'NAT' };
-  const imp = document.getElementById('budget-impact');
+function renderBudgetImpact() {
+  const target = targetGrowth(budgetDraft.portfolios, budgetDraft.taxPolicy);
+  const change = draftApprovalChange();
+  const cls = v => v >= 0 ? 'pos' : 'neg';
   let html = `<div class="budget-impact-title">PROJECTED IMPACT</div>`;
-  html += `<div class="impact-row"><span class="il">ECONOMIC GROWTH</span><span class="iv ${projectedGrowth >= 0 ? 'pos' : 'neg'}">${projectedGrowth >= 0 ? '+' : ''}${projectedGrowth}%</span></div>`;
+  html += `<div class="impact-row"><span class="il">ECONOMIC GROWTH NOW</span><span class="iv ${cls(gameState.economicGrowth)}">${formatPct(gameState.economicGrowth)}</span></div>`;
+  html += `<div class="impact-row"><span class="il">GROWTH WILL HEAD TOWARDS</span><span class="iv ${cls(target)}">${formatPct(target)}</span></div>`;
   html += `<div style="margin:6px 0;border-top:1px solid #333;"></div>`;
   html += `<div class="impact-row"><span class="il">APPROVAL CHANGES</span><span class="iv"></span></div>`;
-  for (const fk in totalApproval) {
-    const v = totalApproval[fk];
-    if (v !== 0) {
-      html += `<div class="impact-row"><span class="il">${fNames[fk]}</span><span class="iv ${v > 0 ? 'pos' : 'neg'}">${v > 0 ? '+' : ''}${v}%</span></div>`;
-    }
+  for (const fk in change) {
+    if (round1(change[fk]) !== 0) html += `<div class="impact-row"><span class="il">${FACTION_SHORT[fk]}</span><span class="iv ${cls(change[fk])}">${formatPct(change[fk])}</span></div>`;
   }
-  imp.innerHTML = html;
+  document.getElementById('budget-impact').innerHTML = html;
 }
 
 function confirmBudget() {
   const income = getIncomeForTax(budgetDraft.taxPolicy);
   let spending = 0; for (const pk in budgetDraft.portfolios) spending += budgetDraft.portfolios[pk];
 
-  // Apply tax effects on growth
-  if (budgetDraft.taxPolicy === 'low') gameState.economicGrowth += 1;
-  if (budgetDraft.taxPolicy === 'high') gameState.economicGrowth -= 1;
-
-  // Apply spending effect on growth (industry weighted 2x)
-  gameState.economicGrowth += calcSpendingGrowthEffect();
-  gameState.economicGrowth = Math.round(gameState.economicGrowth * 10) / 10;
-
-  // Apply tax approval effects
-  if (budgetDraft.taxPolicy === 'low') {
-    gameState.factions.revolutionaries.approval = Math.max(0, Math.min(100, gameState.factions.revolutionaries.approval - 10));
-    gameState.factions.conservatives.approval = Math.max(0, Math.min(100, gameState.factions.conservatives.approval + 10));
-  }
-  if (budgetDraft.taxPolicy === 'high') {
-    gameState.factions.revolutionaries.approval = Math.max(0, Math.min(100, gameState.factions.revolutionaries.approval + 10));
-    gameState.factions.liberals.approval = Math.max(0, Math.min(100, gameState.factions.liberals.approval - 3));
-    gameState.factions.conservatives.approval = Math.max(0, Math.min(100, gameState.factions.conservatives.approval - 10));
-    gameState.factions.nationalists.approval = Math.max(0, Math.min(100, gameState.factions.nationalists.approval - 3));
-  }
-
-  // Apply portfolio approval effects (capped at +2/-1 per portfolio)
-  const portApproval = calcPortfolioApproval();
-  for (const fk in portApproval) {
-    gameState.factions[fk].approval = Math.max(0, Math.min(100, gameState.factions[fk].approval + portApproval[fk]));
-  }
+  const change = draftApprovalChange();
+  for (const fk in change) changeApproval(fk, change[fk]);
 
   // Store budget state
   gameState.taxPolicy = budgetDraft.taxPolicy;
   gameState.annualIncome = income;
   gameState.annualSpending = spending;
-  gameState.lastSpending = spending;
   gameState.monthlyBudgetEffect = Math.round((income - spending) / 12);
   for (const pk in budgetDraft.portfolios) gameState.portfolios[pk] = budgetDraft.portfolios[pk];
   gameState.budgetSet = true;
   gameState.firstBudgetDone = true;
-  gameState.nextBudgetTurn = gameState.turn + 12;
+  gameState.nextBudgetTurn = gameState.turn + BALANCE.budgetInterval;
 
   showScreen('main-screen');
   renderDashboard();
@@ -778,23 +821,24 @@ function getApprovalColor(v) { return v >= 60 ? 'var(--green)' : v >= 30 ? 'var(
 function getApprovalClass(v) { return v >= 60 ? 'approval-high' : v >= 30 ? 'approval-mid' : 'approval-low'; }
 function formatMoney(n) {
   if (n < 0) return '-' + formatMoney(-n);
-  return n >= 1e6 ? '$' + (n/1e6).toFixed(1) + 'M' : n >= 1e3 ? '$' + (n/1e3).toFixed(0) + 'K' : '$' + n;
+  return n >= 999500 ? '$' + (n/1e6).toFixed(1) + 'M' : n >= 1e3 ? '$' + (n/1e3).toFixed(0) + 'K' : '$' + n;
 }
 
 function renderDashboard() {
   document.getElementById('dash-avatar').textContent = gameState.playerGender === 'male' ? '🧔' : '👩';
   document.getElementById('dash-name').textContent = gameState.playerName;
   document.getElementById('dash-date').textContent = MONTHS[gameState.month] + ' ' + gameState.year;
-  document.getElementById('dash-turn').textContent = 'TURN ' + (gameState.turn + 1) + ' / 240';
+  document.getElementById('dash-turn').textContent = 'TURN ' + (gameState.turn + 1) + ' / ' + BALANCE.totalTurns;
 
   const treasuryEl = document.getElementById('stat-treasury');
   treasuryEl.textContent = formatMoney(gameState.treasury);
   treasuryEl.className = 'stat-value ' + (gameState.treasury >= 0 ? 'positive' : 'negative');
   const ecoEl = document.getElementById('stat-economy');
-  ecoEl.textContent = (gameState.economicGrowth >= 0 ? '+' : '') + gameState.economicGrowth + '%';
+  ecoEl.textContent = formatPct(gameState.economicGrowth) + (gameState.budgetSet ? ' (HEADING TO ' + formatPct(targetGrowth()) + ')' : '');
   ecoEl.className = 'stat-value ' + (gameState.economicGrowth >= 0 ? 'positive' : 'negative');
 
   const trendEl = document.getElementById('stat-trend');
+  trendEl.style.color = ''; // clear the colour left by an earlier month
   const negM = gameState.consecutiveNegativeMonths, posM = gameState.consecutivePositiveMonths;
   if (negM >= 6 && gameState.economicGrowth < -5) { trendEl.textContent = '▼▼ SEVERE (' + negM + 'MO)'; trendEl.className = 'stat-value negative'; }
   else if (negM >= 6) { trendEl.textContent = '▼ DECLINING (' + negM + 'MO)'; trendEl.className = 'stat-value negative'; }
@@ -806,6 +850,7 @@ function renderDashboard() {
 
   // Budget line
   const budgetEl = document.getElementById('stat-budget');
+  budgetEl.style.color = '';
   if (gameState.budgetSet) {
     const bal = gameState.annualIncome - gameState.annualSpending;
     budgetEl.textContent = (bal >= 0 ? '+' : '') + formatMoney(bal) + '/YR';
@@ -813,6 +858,10 @@ function renderDashboard() {
   } else {
     budgetEl.textContent = 'NOT SET'; budgetEl.className = 'stat-value'; budgetEl.style.color = 'var(--dim)';
   }
+
+  const loans = loanRepayment();
+  document.getElementById('row-imf').style.display = loans > 0 ? 'flex' : 'none';
+  document.getElementById('stat-imf').textContent = '-' + formatMoney(loans) + '/MO';
 
   const approval = calculatePublicApproval();
   document.getElementById('stat-approval').textContent = approval + '%';
@@ -823,8 +872,8 @@ function renderDashboard() {
   const factionList = document.getElementById('faction-list'); factionList.innerHTML = '';
   const names = { revolutionaries: '✊ REVOLUTIONARIES', liberals: '⚖️ LIBERALS', conservatives: '🏛️ CONSERVATIVES', nationalists: '🏴 NATIONALISTS' };
   for (const key in gameState.factions) {
-    const f = gameState.factions[key]; const card = document.createElement('div'); card.className = 'faction-card ' + key;
-    card.innerHTML = `<div class="faction-name">${names[key]}</div><div class="faction-bars"><div class="bar-row"><span class="bar-label">SIZE</span><div class="bar-track"><div class="bar-fill size" style="width:${f.size}%"></div></div><span class="bar-value">${f.size}%</span></div><div class="bar-row"><span class="bar-label">APPROVAL</span><div class="bar-track"><div class="bar-fill ${getApprovalClass(f.approval)}" style="width:${f.approval}%"></div></div><span class="bar-value">${f.approval}%</span></div></div>`;
+    const f = gameState.factions[key]; const appr = approvalOf(key); const card = document.createElement('div'); card.className = 'faction-card ' + key;
+    card.innerHTML = `<div class="faction-name">${names[key]}</div><div class="faction-bars"><div class="bar-row"><span class="bar-label">SIZE</span><div class="bar-track"><div class="bar-fill size" style="width:${f.size}%"></div></div><span class="bar-value">${f.size}%</span></div><div class="bar-row"><span class="bar-label">APPROVAL</span><div class="bar-track"><div class="bar-fill ${getApprovalClass(appr)}" style="width:${appr}%"></div></div><span class="bar-value">${appr}%</span></div></div>`;
     factionList.appendChild(card);
   }
   if (gameState.parliament) renderParliament();
@@ -853,522 +902,14 @@ function renderParliament() {
 }
 
 // ===== EVENT SYSTEM =====
-const EVENTS = [
-  {
-    id: 'rich_fleeing',
-    title: 'THE RICH PIGS ARE FLEEING!',
-    summary: 'Comrade, the bourgeois reactionaries are fleeing our revolution! Economic growth is collapsing as the rich are taking their assets and leaving! How will we proceed?',
-    trigger: 'first_budget',
-    options: [
-      {
-        text: 'Seize their assets and throw them in jail before they escape!',
-        effects: { treasury: 10000000, growth: -2.5, approval: { liberals: -10, conservatives: -20, nationalists: -20 } },
-        hiddenEffects: {}
-      },
-      {
-        text: "Allow them to leave... they'll come crawling back.",
-        effects: {},
-        hiddenEffects: { factionSize: { liberals: -2, conservatives: -2 } }
-      },
-      {
-        text: "Let's make new friends - offer business leaders cushy jobs in government.",
-        effects: { growth: 2.5, approval: { conservatives: 10, nationalists: 10, revolutionaries: -10 } },
-        hiddenEffects: {}
-      }
-    ]
-  },
-  {
-    id: 'union_raise',
-    title: 'THE UNION LEADERS NEED A RAISE!',
-    summary: "Comrade, the General Secretaries of our trade unions say that they can't afford new shoes for their children. Perhaps we could find some spare cash to support our allies?",
-    trigger: 'random',
-    options: [
-      {
-        text: 'Nobody will notice some bank transfers to Switzerland.',
-        effects: { treasury: -1000000, growth: -1, approval: { revolutionaries: 5 } },
-        hiddenEffects: {}
-      },
-      {
-        text: 'Send them away!',
-        effects: { approval: { liberals: 5 } },
-        hiddenEffects: {}
-      }
-    ]
-  },
-  {
-    id: 'foreign_investment',
-    title: 'A CHANCE FOR FOREIGN INVESTMENT!',
-    summary: 'Comrade, an international firm have taken an interest in some of our natural resources. Perhaps we can provide some favourable terms for investment?',
-    trigger: 'random',
-    options: [
-      {
-        text: 'Our resources belong to the workers!',
-        effects: { approval: { revolutionaries: 5, conservatives: -5, nationalists: 5, liberals: -5 } },
-        hiddenEffects: {}
-      },
-      {
-        text: 'There is no harm in allowing this.',
-        effects: { growth: 2, approval: { conservatives: 5, liberals: 5, revolutionaries: -10, nationalists: -5 } },
-        hiddenEffects: {}
-      },
-      {
-        text: 'Try to sweeten the deal - demand an up-front payment for our schools.',
-        effects: { treasury: 3000000, growth: 1, approval: { conservatives: 5, liberals: 5, revolutionaries: -5, nationalists: -5 } },
-        hiddenEffects: {}
-      }
-    ]
-  },
-  {
-    id: 'bourgeois_poet',
-    title: 'A BOURGEOIS POET HAS HAD A SURPRISE HIT!',
-    summary: 'Comrade, a degenerate book of "poetry" criticising the revolution has become an airport bestseller. Our Minister of Culture wants to know how to respond?',
-    trigger: 'random',
-    options: [
-      {
-        text: 'Free speech in the arts is absolute.',
-        effects: { growth: 0.5, approval: { revolutionaries: -2, liberals: -2, conservatives: -2, nationalists: -2 } },
-        hiddenEffects: { factionSize: { revolutionaries: -3 } }
-      },
-      {
-        text: 'We must find a revolutionary poet!',
-        effects: { treasury: -1000000 },
-        hiddenEffects: { factionSize: { revolutionaries: 3 } }
-      },
-      {
-        text: 'Ban this sick filth!',
-        effects: { growth: -1, approval: { liberals: -10 } },
-        hiddenEffects: {}
-      }
-    ]
-  },
-  {
-    id: 'field_jackets',
-    title: 'OUR SOLDIERS NEED NEW FIELD JACKETS!',
-    summary: "Comrade, our Minister of Defence has once again complained about our underfunded military. He says the troops' field jackets imported from America are in last season's style! Shall we produce our own?",
-    trigger: 'random',
-    options: [
-      {
-        text: 'Open a luxury garment factory.',
-        effects: { treasury: -2000000, growth: 0.5, approval: { nationalists: 5 } },
-        hiddenEffects: {}
-      },
-      {
-        text: 'A sweat shop will do.',
-        effects: { treasury: -1000000, growth: 0.5, approval: { revolutionaries: -5, nationalists: 5 } },
-        hiddenEffects: {}
-      },
-      {
-        text: "What's wrong with old clothes?",
-        effects: { approval: { nationalists: -5 } },
-        hiddenEffects: {}
-      }
-    ]
-  },
-  {
-    id: 'wall_street',
-    title: 'WALL STREET HAS DONE IT AGAIN!',
-    summary: 'Comrade, the American banks have once again been caught in a bubble! The global economy has hit a downturn and even we cannot escape. What shall we do?',
-    trigger: 'random',
-    options: [
-      {
-        text: 'Guarantee jobs for our workers!',
-        effects: { treasury: -5000000, growth: -4, approval: { revolutionaries: 5, conservatives: -5 } },
-        hiddenEffects: {}
-      },
-      {
-        text: 'We must live within our means...',
-        effects: { growth: -8, approval: { revolutionaries: -10, conservatives: 5 } },
-        hiddenEffects: {}
-      }
-    ]
-  },
-  {
-    id: 'beachfront',
-    title: 'WE HAVE SOME GREAT BEACHFRONT REAL ESTATE!',
-    summary: "Comrade, the architect's plans are quite the attraction! A nice new hotel would attract tourists with deep pockets. Should we build this for the state, or attract some wealthy investors to pay up front?",
-    trigger: 'random',
-    options: [
-      {
-        text: 'The Revolutionary Hotel it is! Build it with public money.',
-        effects: { treasury: -1000000, growth: 1, approval: { revolutionaries: 3 } },
-        hiddenEffects: {}
-      },
-      {
-        text: 'It is important to attract foreign investment.',
-        effects: { growth: 0.5, approval: { conservatives: 3 } },
-        hiddenEffects: {}
-      },
-      {
-        text: 'We have enough tourists as it is!',
-        effects: { approval: { conservatives: -3, liberals: -3 } },
-        hiddenEffects: {}
-      }
-    ]
-  },
-  {
-    id: 'tripadvisor',
-    title: "WE RECEIVED THE WORLD'S WORST TRIPADVISOR REVIEW!",
-    summary: 'Comrade, the reputation of our tourist industry is through the floor! What should we do to attract more visitors?',
-    trigger: 'random',
-    options: [
-      {
-        text: 'A lavish PR campaign will win people round.',
-        effects: { treasury: -5000000, growth: -3 },
-        hiddenEffects: {}
-      },
-      {
-        text: 'We must invest more in our traditional culture to give visitors an unforgettable experience.',
-        effects: { treasury: -2000000, growth: -5 },
-        hiddenEffects: {}
-      },
-      {
-        text: 'We should focus on other things.',
-        effects: { growth: -8 },
-        hiddenEffects: {}
-      }
-    ]
-  },
-  {
-    id: 'commodity_crisis',
-    title: 'COMMODITY CRISIS!',
-    summary: 'Comrade, the price of key goods has skyrocketed! This batch of inflation is making it harder for our industries to compete and they are passing price rises onto consumers. Who should we protect?',
-    trigger: 'random',
-    options: [
-      {
-        text: 'Our industry must remain viable - let them pass on price rises.',
-        effects: { growth: -3, approval: { revolutionaries: -5, liberals: -3, nationalists: -3 } },
-        hiddenEffects: {}
-      },
-      {
-        text: 'Our people come first! Freeze prices and deal with the consequences.',
-        effects: { treasury: -1000000, growth: -3, approval: { revolutionaries: 5, nationalists: 5, liberals: -3 } },
-        hiddenEffects: {}
-      }
-    ]
-  },
-  {
-    id: 'war_borders',
-    title: 'WAR NEAR OUR BORDERS!',
-    summary: 'Comrade, our allies are under unprovoked attack! Well - they are under attack. Shall we go to their aid?',
-    trigger: 'random',
-    options: [
-      {
-        text: 'Send our troops now! Build munitions factories!',
-        effects: { treasury: -10000000, growth: 2, approval: { revolutionaries: 10, nationalists: 10, liberals: -20, conservatives: -10 } },
-        hiddenEffects: {}
-      },
-      {
-        text: 'Send them aid and supplies... but they can fight their own war.',
-        effects: { treasury: -5000000, approval: { revolutionaries: 2, nationalists: 2, liberals: -2, conservatives: -2 } },
-        hiddenEffects: {}
-      },
-      {
-        text: 'Give peace a chance, man.',
-        effects: { approval: { revolutionaries: -5, nationalists: -5, liberals: 5, conservatives: 5 } },
-        hiddenEffects: {}
-      }
-    ]
-  },
-  {
-    id: 'miners_pensions',
-    title: "THE MINERS WANT THEIR PENSIONS!",
-    summary: "Comrade, the last government swindled our mineworkers out of their rightful pensions! But now they have turned up at our door looking for what is theirs... and the bill isn't cheap. Should we pay up?",
-    trigger: 'random',
-    options: [
-      {
-        text: 'Give them what is due!',
-        effects: { treasury: -4000000, approval: { revolutionaries: 4 } },
-        hiddenEffects: {}
-      },
-      {
-        text: 'Take it up with the last guy.',
-        effects: { approval: { revolutionaries: -4 } },
-        hiddenEffects: {}
-      }
-    ]
-  },
-  {
-    id: 'drought',
-    title: "IT HASN'T RAINED FOR MONTHS!",
-    summary: 'Comrade, it turns out that "climate change" might be a bigger issue than we\'d thought. Our crops are perishing in the fields and we are running out of food in the markets! What should we do?',
-    trigger: 'random',
-    options: [
-      {
-        text: 'Import food from abroad and get cash to our farmers.',
-        effects: { treasury: -8000000, growth: -5, approval: { revolutionaries: 5, nationalists: 5 } },
-        hiddenEffects: {}
-      },
-      {
-        text: 'It\'s time for an aid appeal. We cannot be too proud.',
-        effects: { growth: -10, approval: { nationalists: -5 } },
-        hiddenEffects: {}
-      },
-      {
-        text: 'These things will work themselves out...',
-        effects: { growth: -15, approval: { revolutionaries: -20, liberals: -20, conservatives: -20, nationalists: -20 } },
-        hiddenEffects: {}
-      }
-    ]
-  },
-  {
-    id: 'nationalise_cars',
-    title: 'WE SHOULD TAKE THAT FOR OURSELVES!',
-    summary: 'Comrade, our car manufacturers are owned by greedy foreign shareholders! Our Minister of Industry has suggested they would be better owned by the government.',
-    trigger: 'random',
-    options: [
-      {
-        text: 'Nationalise without compensation!',
-        effects: { treasury: 5000000, growth: -2, approval: { revolutionaries: 10, liberals: -10, conservatives: -20, nationalists: 5 } },
-        hiddenEffects: {}
-      },
-      {
-        text: 'Buy them out...',
-        effects: { treasury: -5000000, growth: 2, approval: { revolutionaries: 5, liberals: 5, conservatives: -10, nationalists: 5 } },
-        hiddenEffects: {}
-      },
-      {
-        text: "Leave them be, or we'll scare off investors.",
-        effects: { approval: { revolutionaries: -5, conservatives: 5 } },
-        hiddenEffects: {}
-      }
-    ]
-  },
-  {
-    id: 'highways',
-    title: 'ROAD TO NOWHERE!',
-    summary: 'Comrade, our Minister of Transport has brought forward plans for a massive network of new highways! The construction unions are delighted, but concerned schoolchildren are petitioning against destroying their "green spaces". Shall we go ahead?',
-    trigger: 'random',
-    options: [
-      {
-        text: 'Build baby build!',
-        effects: { treasury: -5000000, growth: 1, approval: { liberals: -10 } },
-        hiddenEffects: {}
-      },
-      {
-        text: 'Save the trees.',
-        effects: { approval: { liberals: 10 } },
-        hiddenEffects: {}
-      }
-    ]
-  },
-  {
-    id: 'railways',
-    title: 'MIDNIGHT TRAIN GOING ANYWHERE!',
-    summary: 'Comrade, our Minister of Transport has agreed a deal to build a new network of high speed railways! He forgot to check with you first... Shall we go ahead?',
-    trigger: 'random',
-    options: [
-      {
-        text: 'Make them go as fast as possible!',
-        effects: { treasury: -5000000, growth: 2, approval: { conservatives: -5 } },
-        hiddenEffects: {}
-      },
-      {
-        text: 'I like the old slow trains.',
-        effects: { approval: { conservatives: 5 } },
-        hiddenEffects: {}
-      }
-    ]
-  },
-  {
-    id: 'smog',
-    title: 'THE SMOG IS GETTING TOO MUCH!',
-    summary: 'Comrade, our efforts to stimulate industry have led *cough* to dirty air, filthy rivers, and contaminated soils! Should we push on... or clean up?',
-    trigger: 'random',
-    options: [
-      {
-        text: 'Clean up our act and fine those responsible!',
-        effects: { treasury: 2000000, growth: -1, approval: { liberals: 10 } },
-        hiddenEffects: {}
-      },
-      {
-        text: "What's a little lung disease between friends?",
-        effects: { treasury: -2000000, growth: 1, approval: { liberals: -10 } },
-        hiddenEffects: {}
-      }
-    ]
-  },
-  {
-    id: 'tree_children',
-    title: 'A TREE FOR EVERY CHILD!',
-    summary: 'Comrade, our Minister of Education turned up drunk to a teachers union conference and promised to plant a tree for every child. This has not been budgeted for! What should we do?',
-    trigger: 'random',
-    options: [
-      {
-        text: 'Children are the future, and so are trees.',
-        effects: { treasury: -1000000, approval: { revolutionaries: 5, liberals: 5, conservatives: 5, nationalists: 5 } },
-        hiddenEffects: {}
-      },
-      {
-        text: 'He can pay for it himself!',
-        effects: { approval: { revolutionaries: -5, liberals: -5, conservatives: -5, nationalists: -5 } },
-        hiddenEffects: {}
-      }
-    ]
-  },
-  {
-    id: 'second_may_day',
-    title: 'A SECOND MAY DAY!',
-    summary: 'Comrade, our workers are tired... and not very happy! Perhaps a day off would help?',
-    trigger: 'random',
-    options: [
-      {
-        text: 'An annual Revolution Day will ease their spirits!',
-        effects: { treasury: -1000000, approval: { revolutionaries: 5 } },
-        hiddenEffects: { factionSize: { revolutionaries: 3 } }
-      },
-      {
-        text: 'Celebrate our armed forces with an annual Veterans Day!',
-        effects: { treasury: -1000000, approval: { nationalists: 5 } },
-        hiddenEffects: { factionSize: { nationalists: 3 } }
-      },
-      {
-        text: 'Send them back to work!',
-        effects: {},
-        hiddenEffects: {}
-      }
-    ]
-  },
-  {
-    id: 'tabloid_lies',
-    title: 'ANOTHER DAY, ANOTHER TABLOID LIE!',
-    summary: 'Comrade, the filthy newspapers are printing more lies about you and your "personal life"! Surely now is the time to finally act?',
-    trigger: 'random',
-    options: [
-      {
-        text: 'Close them all down!',
-        effects: { growth: -1, approval: { liberals: -20 } },
-        hiddenEffects: {}
-      },
-      {
-        text: 'Replace their editors with those more... loyal.',
-        effects: { growth: -1, approval: { liberals: -10 } },
-        hiddenEffects: { factionSize: { revolutionaries: 5 } }
-      },
-      {
-        text: 'A free press is vital for our international reputation!',
-        effects: {},
-        hiddenEffects: { factionSize: { revolutionaries: -5 } }
-      }
-    ]
-  },
-  {
-    id: 'gangsters',
-    title: 'I KNEW IT WAS HIM ALL ALONG...',
-    summary: "Comrade, the gangsters are out of control! Protection money, smuggling, weapons... they won't let us do any of it! Is it time for a crack down?",
-    trigger: 'random',
-    options: [
-      {
-        text: 'Send in the army to clear them out!',
-        effects: { growth: 1, approval: { nationalists: 5 } },
-        hiddenEffects: {}
-      },
-      {
-        text: 'Perhaps we can turn them into friends...',
-        effects: { treasury: 3000000, growth: -2 },
-        hiddenEffects: {}
-      }
-    ]
-  },
-  {
-    id: 'nature_reserves',
-    title: 'LAND FOR THE WORKERS!',
-    summary: 'Comrade, our people are stuck in grimy towns without fresh air and the wonder of the outdoors. A network of nature reserves would instill national pride! Shall we go ahead?',
-    trigger: 'random',
-    options: [
-      {
-        text: 'Let a thousand flowers bloom!',
-        effects: { treasury: -3000000, approval: { revolutionaries: 5, liberals: 5, conservatives: 5, nationalists: 5 } },
-        hiddenEffects: {}
-      },
-      {
-        text: 'That land would make a better factory.',
-        effects: { growth: 1 },
-        hiddenEffects: {}
-      }
-    ]
-  },
-  {
-    id: 'music_festival',
-    title: "WORKER'S WOODSTOCK!",
-    summary: 'Comrade, the people are bored! We could entertain our workers - and more than a few tourists - with a grand music festival. Is it worth the cost?',
-    trigger: 'random',
-    options: [
-      {
-        text: 'Can we book Dylan?',
-        effects: { treasury: -5000000, growth: 2 },
-        hiddenEffects: {}
-      },
-      {
-        text: "It'd be too loud, man.",
-        effects: {},
-        hiddenEffects: {}
-      }
-    ]
-  },
-  {
-    id: 'wrestling',
-    title: 'KEEP IT KAYFABE!',
-    summary: 'Comrade, we have been approached by a large wrestling promotion who want to hold a major event! Our Minister of Culture thinks it is capitalist nonsense... does he have a point?',
-    trigger: 'random',
-    options: [
-      {
-        text: 'Dig out my spandex.',
-        effects: { treasury: -2000000, growth: 1 },
-        hiddenEffects: {}
-      },
-      {
-        text: "It's not even a real sport!",
-        effects: {},
-        hiddenEffects: {}
-      }
-    ]
-  },
-  {
-    id: 'world_cup',
-    title: 'A CHANCE TO SHINE ON THE WORLD STAGE!',
-    summary: 'Comrade, we have a chance to qualify for the World Cup! Our team is... okay. Maybe our chances would be better if we offered the referee a nice... retirement package?',
-    trigger: 'random',
-    options: [
-      {
-        text: 'Give him whatever he wants. And ask about the FIFA Peace Prize.',
-        effects: { treasury: -1000000, growth: 2, approval: { nationalists: 5 } },
-        hiddenEffects: {}
-      },
-      {
-        text: "We will qualify honestly, or we won't qualify at all.",
-        effects: {},
-        hiddenEffects: {}
-      }
-    ]
-  },
-  {
-    id: 'oil_spill',
-    title: 'THE BLACK, BLACK OIL!',
-    summary: 'Comrade, an oil tanker has crashed and our beaches are covered in black mess! We are being blamed for our... relaxed environmental protections. Who should we blame instead?',
-    trigger: 'random',
-    options: [
-      {
-        text: 'Find the environmental officials responsible and jail them! Jail somebody...',
-        effects: { growth: -3, approval: { liberals: -5 } },
-        hiddenEffects: {}
-      },
-      {
-        text: 'Blame the oil company - seize some of their assets to pay for it!',
-        effects: { treasury: 5000000, growth: -6, approval: { revolutionaries: 5 } },
-        hiddenEffects: {}
-      }
-    ]
-  }
-];
-
 function checkForEvent() {
   // Priority 1: scripted first event after first budget
   if (gameState.firstBudgetDone && !gameState.eventsCompleted.includes('rich_fleeing')) {
     return EVENTS.find(e => e.id === 'rich_fleeing');
   }
 
-  // Priority 2: 20% chance of a random event each month
-  if (Math.random() < 0.2) {
+  // Priority 2: chance of a random event each month
+  if (Math.random() < BALANCE.eventChance) {
     // Get all random events not yet completed
     const available = EVENTS.filter(e => e.trigger === 'random' && !gameState.eventsCompleted.includes(e.id));
     if (available.length > 0) {
@@ -1387,8 +928,6 @@ function showEvent(event) {
   const c = document.getElementById('event-options');
   c.innerHTML = '';
 
-  const fNames = { revolutionaries: 'REV', liberals: 'LIB', conservatives: 'CON', nationalists: 'NAT' };
-
   event.options.forEach((opt, idx) => {
     const div = document.createElement('div');
     div.className = 'event-option';
@@ -1405,8 +944,16 @@ function showEvent(event) {
     // Growth
     if (eff.growth) {
       const pos = eff.growth > 0;
-      const projectedGrowth = Math.round((gameState.economicGrowth + eff.growth) * 10) / 10;
-      effectsHtml += `<div class="event-effect"><span class="ef-label">ECONOMIC GROWTH</span><span class="ef-value ${pos ? 'pos' : 'neg'}">${projectedGrowth >= 0 ? '+' : ''}${projectedGrowth}%</span></div>`;
+      effectsHtml += `<div class="event-effect"><span class="ef-label">ECONOMIC GROWTH</span><span class="ef-value ${pos ? 'pos' : 'neg'}">${formatPct(eff.growth)} (TO ${formatPct(gameState.economicGrowth + eff.growth)})</span></div>`;
+    }
+
+    if (eff.lastingGrowth) {
+      effectsHtml += `<div class="event-effect"><span class="ef-label">LASTING GROWTH</span><span class="ef-value ${eff.lastingGrowth > 0 ? 'pos' : 'neg'}">${formatPct(eff.lastingGrowth)}</span></div>`;
+    }
+
+    if (eff.imfLoan) {
+      const loan = BALANCE.imfLoan;
+      effectsHtml += `<div class="event-effect"><span class="ef-label">REPAYMENTS</span><span class="ef-value neg">-${formatMoney(loan.monthly)}/MO FOR ${loan.months} MONTHS</span></div>`;
     }
 
     // Approval
@@ -1414,7 +961,7 @@ function showEvent(event) {
       for (const fk in eff.approval) {
         const v = eff.approval[fk];
         if (v !== 0) {
-          effectsHtml += `<div class="event-effect"><span class="ef-label">${fNames[fk]} APPROVAL</span><span class="ef-value ${v > 0 ? 'pos' : 'neg'}">${v > 0 ? '+' : ''}${v}%</span></div>`;
+          effectsHtml += `<div class="event-effect"><span class="ef-label">${FACTION_SHORT[fk]} APPROVAL</span><span class="ef-value ${v > 0 ? 'pos' : 'neg'}">${v > 0 ? '+' : ''}${v}%</span></div>`;
         }
       }
     }
@@ -1442,11 +989,11 @@ function resolveEvent(optionIdx) {
 
   // Apply visible effects
   if (eff.treasury) gameState.treasury += eff.treasury;
-  if (eff.growth) gameState.economicGrowth = Math.round((gameState.economicGrowth + eff.growth) * 10) / 10;
+  if (eff.growth) gameState.economicGrowth += eff.growth;
+  if (eff.lastingGrowth) gameState.lastingGrowth += eff.lastingGrowth;
+  if (eff.imfLoan) gameState.imfLoans.push({ monthly: BALANCE.imfLoan.monthly, monthsLeft: BALANCE.imfLoan.months });
   if (eff.approval) {
-    for (const fk in eff.approval) {
-      gameState.factions[fk].approval = Math.max(0, Math.min(100, gameState.factions[fk].approval + eff.approval[fk]));
-    }
+    for (const fk in eff.approval) changeApproval(fk, eff.approval[fk]);
   }
 
   // Apply hidden effects (faction size changes - not shown to player)
@@ -1470,14 +1017,13 @@ function resolveEvent(optionIdx) {
         });
       }
     }
+    // Sizes are floored at 1, so give any rounding difference to the largest faction
+    const all = Object.values(gameState.factions);
+    const largest = all.reduce((a, b) => (b.size > a.size ? b : a));
+    largest.size += 100 - all.reduce((sum, f) => sum + f.size, 0);
   }
 
-  // Apply hidden IMF debt if present
-  if (hidden.imfDebt) {
-    gameState.imfDebtPayment += hidden.imfDebt;
-  }
-
-  gameState.eventsCompleted.push(event.id);
+  if (!event.repeatable) gameState.eventsCompleted.push(event.id);
   gameState.pendingEvent = null;
 
   showScreen('main-screen');
@@ -1500,26 +1046,42 @@ function applyFactionSizeDrift() {
   }
 }
 
-function applyEconomicApprovalEffects() {
-  if (gameState.economicGrowth < 0) { gameState.consecutiveNegativeMonths++; gameState.consecutivePositiveMonths = 0; }
-  else if (gameState.economicGrowth > 0) { gameState.consecutivePositiveMonths++; gameState.consecutiveNegativeMonths = 0; }
-  else { gameState.consecutiveNegativeMonths = 0; gameState.consecutivePositiveMonths = 0; }
-  let ac = 0;
-  if (gameState.consecutiveNegativeMonths >= 6) { ac = gameState.economicGrowth < -5 ? -3 : -1; }
-  if (gameState.consecutivePositiveMonths >= 6) { ac = gameState.economicGrowth > 5 ? 2 : 1; }
-  if (ac !== 0) { for (const k in gameState.factions) gameState.factions[k].approval = Math.max(0, Math.min(100, gameState.factions[k].approval + ac)); }
-  return ac;
+function applyGrowth() {
+  gameState.economicGrowth += (targetGrowth() - gameState.economicGrowth) * BALANCE.growth.reversion;
+  gameState.growthThisYear.push(gameState.economicGrowth);
 }
 
+function applyApprovalChanges() {
+  const A = BALANCE.approval, growth = round1(gameState.economicGrowth);
+  if (growth < 0) { gameState.consecutiveNegativeMonths++; gameState.consecutivePositiveMonths = 0; }
+  else if (growth > 0) { gameState.consecutivePositiveMonths++; gameState.consecutiveNegativeMonths = 0; }
+  else { gameState.consecutiveNegativeMonths = 0; gameState.consecutivePositiveMonths = 0; }
+  let trend = 0;
+  if (gameState.consecutiveNegativeMonths >= A.trendMonths) trend = growth < A.severeBelow ? A.severe : A.recession;
+  if (gameState.consecutivePositiveMonths >= A.trendMonths) trend = growth > A.boomAbove ? A.boom : A.growing;
+  // Memories fade: approval drifts back to what current policies deserve
+  const policy = policyApproval(gameState.portfolios, gameState.taxPolicy);
+  // ...and each term in office makes the old promises sound a little more tired
+  const fatigue = A.fatiguePerTerm * Math.max(0, gameState.electionsWon - 1);
+  for (const fk in gameState.factions) {
+    const settled = A.baseline[fk] + policy[fk] - fatigue;
+    changeApproval(fk, trend + (settled - gameState.factions[fk].approval) * A.drift);
+  }
+}
+
+function loanRepayment() { return gameState.imfLoans.reduce((sum, l) => sum + l.monthly, 0); }
+
 function applyTreasuryChange() {
-  // Monthly budget effect (income - spending) / 12, plus IMF debt
-  const change = gameState.monthlyBudgetEffect - gameState.imfDebtPayment;
+  const change = gameState.monthlyBudgetEffect - loanRepayment();
+  gameState.imfLoans.forEach(l => { l.monthsLeft--; });
+  gameState.imfLoans = gameState.imfLoans.filter(l => l.monthsLeft > 0);
   gameState.treasury += change;
   return change;
 }
 
-function generateStatusMessage(ac, tc) {
+function generateStatusMessage(tc) {
   const parts = [];
+  if (gameState.monthsOfUnrest > 0) parts.push(`⚠ UNREST! RAISE APPROVAL TO ${BALANCE.collapse.below}% WITHIN ${BALANCE.collapse.months - gameState.monthsOfUnrest} MONTHS OR BE OVERTHROWN`);
   if (gameState.consecutiveNegativeMonths >= 6 && gameState.economicGrowth < -5) parts.push('SEVERE RECESSION — APPROVAL FALLING FAST');
   else if (gameState.consecutiveNegativeMonths >= 6) parts.push('RECESSION DRAGS ON — APPROVAL DECLINING');
   else if (gameState.consecutiveNegativeMonths >= 3) parts.push('THE ECONOMY STRUGGLES...');
@@ -1532,86 +1094,15 @@ function generateStatusMessage(ac, tc) {
   return parts.join(' — ');
 }
 
-function showBankruptcyEvent() {
-  const bankruptcyEvent = {
-    id: '_bankruptcy_' + gameState.turn,
-    title: 'WE HAVE RUN OUT OF CASH!',
-    summary: 'Comrade, our treasury has run dry... What should we do?',
-    options: [
-      {
-        text: 'Seize some assets from the rich!',
-        effects: { treasury: 10000000, growth: -10, approval: { liberals: -10, conservatives: -20, nationalists: -10 } },
-        hiddenEffects: {}
-      },
-      {
-        text: 'Ask the IMF for a loan!',
-        effects: { treasury: 10000000, growth: -5, approval: { revolutionaries: -20, liberals: -10, conservatives: -10, nationalists: -10 } },
-        hiddenEffects: { imfDebt: 500000 }
-      },
-      {
-        text: 'Run out of money? Just print some more!',
-        effects: { treasury: 10000000, growth: -10, approval: { revolutionaries: -10, liberals: -10, conservatives: -10, nationalists: -10 } },
-        hiddenEffects: {}
-      }
-    ]
-  };
-  // Don't add to eventsCompleted — this can fire multiple times
-  gameState.pendingEvent = bankruptcyEvent;
-  document.getElementById('event-title').textContent = '★ ' + bankruptcyEvent.title + ' ★';
-  document.getElementById('event-summary').textContent = bankruptcyEvent.summary;
-
-  const c = document.getElementById('event-options');
-  c.innerHTML = '';
-  const fNames = { revolutionaries: 'REV', liberals: 'LIB', conservatives: 'CON', nationalists: 'NAT' };
-
-  bankruptcyEvent.options.forEach((opt, idx) => {
-    const div = document.createElement('div');
-    div.className = 'event-option';
-    let effectsHtml = '<div class="event-option-effects">';
-    const eff = opt.effects;
-    if (eff.treasury) {
-      const pos = eff.treasury > 0;
-      effectsHtml += `<div class="event-effect"><span class="ef-label">TREASURY</span><span class="ef-value ${pos ? 'pos' : 'neg'}">${pos ? '+' : ''}${formatMoney(eff.treasury)}</span></div>`;
-    }
-    if (eff.growth) {
-      const projectedGrowth = Math.round((gameState.economicGrowth + eff.growth) * 10) / 10;
-      effectsHtml += `<div class="event-effect"><span class="ef-label">ECONOMIC GROWTH</span><span class="ef-value ${projectedGrowth >= 0 ? 'pos' : 'neg'}">${projectedGrowth >= 0 ? '+' : ''}${projectedGrowth}%</span></div>`;
-    }
-    if (eff.approval) {
-      for (const fk in eff.approval) {
-        const v = eff.approval[fk];
-        if (v !== 0) effectsHtml += `<div class="event-effect"><span class="ef-label">${fNames[fk]} APPROVAL</span><span class="ef-value ${v > 0 ? 'pos' : 'neg'}">${v > 0 ? '+' : ''}${v}%</span></div>`;
-      }
-    }
-    effectsHtml += '</div>';
-    div.innerHTML = `<div class="event-option-title">${idx + 1}. ${opt.text}</div>${effectsHtml}`;
-    div.onclick = () => resolveBankruptcyEvent(idx);
-    c.appendChild(div);
-  });
-
-  showScreen('event-screen');
-}
-
-function resolveBankruptcyEvent(optionIdx) {
-  const event = gameState.pendingEvent;
-  const opt = event.options[optionIdx];
-  const eff = opt.effects;
-  const hidden = opt.hiddenEffects || {};
-
-  if (eff.treasury) gameState.treasury += eff.treasury;
-  if (eff.growth) gameState.economicGrowth = Math.round((gameState.economicGrowth + eff.growth) * 10) / 10;
-  if (eff.approval) {
-    for (const fk in eff.approval) {
-      gameState.factions[fk].approval = Math.max(0, Math.min(100, gameState.factions[fk].approval + eff.approval[fk]));
-    }
+function goBankrupt() {
+  gameState.bankruptcies++;
+  const left = BALANCE.bankruptcyLimit - gameState.bankruptcies;
+  if (left <= 0) {
+    gameOver('THE TREASURY IS EMPTY AGAIN AND NOBODY WILL LEND YOU A KOPEK. YOUR UNPAID GUARDS HAVE GONE HOME, AND TAKEN THE FURNITURE. THE REVOLUTION IS OVER, COMRADE.');
+    return;
   }
-  if (hidden.imfDebt) {
-    gameState.imfDebtPayment += hidden.imfDebt;
-  }
-
-  gameState.pendingEvent = null;
-  showScreen('main-screen');
-  renderDashboard();
+  const warning = left === 1 ? ' One more bankruptcy will finish us!' : ` We can survive only ${left - 1} more of these.`;
+  showEvent({ ...BANKRUPTCY_EVENT, summary: BANKRUPTCY_EVENT.summary + warning });
 }
 
 function nextTurn() {
@@ -1620,17 +1111,26 @@ function nextTurn() {
   if (gameState.month > 11) { gameState.month = 0; gameState.year++; }
 
   applyFactionSizeDrift();
-  const ac = applyEconomicApprovalEffects();
+  // The country holds its breath until the first election and budget
+  if (gameState.budgetSet) { applyGrowth(); applyApprovalChanges(); }
   const tc = applyTreasuryChange();
 
-  // Check for bankruptcy - treasury below zero
-  if (gameState.treasury < 0) {
-    showBankruptcyEvent();
+  const approval = calculatePublicApproval();
+  gameState.approvalTotal += approval;
+  gameState.monthsOfUnrest = approval < BALANCE.collapse.below ? gameState.monthsOfUnrest + 1 : 0;
+  document.getElementById('status-msg').textContent = generateStatusMessage(tc);
+
+  if (gameState.turn >= BALANCE.totalTurns) { completeRule(); return; }
+
+  if (gameState.monthsOfUnrest >= BALANCE.collapse.months) {
+    gameOver('THE CROWDS HAVE STORMED THE PALACE. YOU RECOGNISE SOME OF THE CHANTS — YOU WROTE THEM. THE REVOLUTION HAS HAD ANOTHER REVOLUTION, COMRADE.');
     return;
   }
 
-  // Check for election first
+  // Elections come before bankruptcy, so an empty treasury can't be used to avoid the voters
   if (gameState.turn >= gameState.nextElectionTurn) { showElection(); return; }
+
+  if (gameState.treasury < 0) { goBankrupt(); return; }
 
   // Check for annual budget
   if (gameState.budgetSet && gameState.turn >= gameState.nextBudgetTurn) { showBudget(); return; }
@@ -1639,7 +1139,6 @@ function nextTurn() {
   const event = checkForEvent();
   if (event) { showEvent(event); return; }
 
-  document.getElementById('status-msg').textContent = generateStatusMessage(ac, tc);
   renderDashboard();
 }
 </script>
